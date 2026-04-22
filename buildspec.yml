@@ -1,0 +1,137 @@
+version: 0.2
+
+phases:
+
+  install:
+    commands:
+      # This logic dynamically installs the correct yq binary for the build machine's architecture.
+      - |
+        echo "Detecting machine architecture..."
+        ARCH=$(uname -m)
+        echo "Architecture detected: $ARCH"
+
+        if [ "$ARCH" = "x86_64" ]; then
+          YQ_ARCH="amd64"
+        else
+          YQ_ARCH="arm64"
+        fi
+        echo "Installing yq for architecture: $YQ_ARCH"
+        wget "https://github.com/mikefarah/yq/releases/latest/download/yq_linux_${YQ_ARCH}" -O /usr/local/bin/yq
+
+        chmod +x /usr/local/bin/yq
+        echo "yq installed successfully:"
+        yq --version
+
+  pre_build:
+    commands:
+      - export DOCKER_BUILDKIT=1
+      - |
+          echo "Check after install phase errors - Pre Build Phase"
+          echo "Code build variable value = $CODEBUILD_BUILD_SUCCEEDING"
+          # --- Explicit check for INSTALL phase status ---
+          if [ "$CODEBUILD_BUILD_SUCCEEDING" != "1" ]; then echo "Previous phase failed. Skipping build phase."; exit 1; fi
+          echo "Validating required environment variables for deployment..."
+
+          if [ -z "${APP_NAME}" ] || \
+             [ -z "${DEPLOYMENT_ENVIRONMENT}" ] || \
+             [ -z "${ECR_AWS_ACCOUNT}" ] || \
+             [ -z "${ECR_AWS_REGION}" ]; then
+            echo "ERROR: One or more required environment variables are not set or are empty."
+            exit 1
+          fi
+          echo "  APP_NAME='${APP_NAME}'"
+          echo "  DEPLOYMENT_ENVIRONMENT='${DEPLOYMENT_ENVIRONMENT}'"
+          echo "  ECR_AWS_ACCOUNT='${ECR_AWS_ACCOUNT}'"
+          echo "  ECR_AWS_REGION='${ECR_AWS_REGION}'"
+
+          echo "All required environment variables are populated."
+      - echo "Logging in to Amazon ECR..."
+      - aws ecr get-login-password --region $ECR_AWS_REGION | docker login --username AWS --password-stdin $ECR_REGISTRY_URI
+      - export COMMIT_HASH=$(echo $CODEBUILD_RESOLVED_SOURCE_VERSION | cut -c 1-7)
+
+  build:
+    commands:
+      # --- DYNAMIC DIRECTORY NAVIGATION ---
+      - |
+        echo "Check after prebuild phase errors - Build Phase"
+        echo "Code build variable value = $CODEBUILD_BUILD_SUCCEEDING"
+        # --- Explicit check for INSTALL phase status ---
+        if [ "$CODEBUILD_BUILD_SUCCEEDING" != "1" ]; then echo "Previous phase failed. Skipping build phase."; exit 1; fi
+        if [ -n "$TARGET_BUILD_DIRECTORY" ]; then
+          echo "Target directory filter detected: $TARGET_BUILD_DIRECTORY"
+
+          if [ -d "$TARGET_BUILD_DIRECTORY" ]; then
+            cd "$TARGET_BUILD_DIRECTORY"
+            echo "Changed directory to: $(pwd)"
+          else
+            echo "ERROR: The specified directory '$TARGET_BUILD_DIRECTORY' does not exist in the source."
+            exit 1
+          fi
+        elif [ -n "$APP_DIRECTORY" ]; then
+          # Fallback for legacy behavior or when no filter is applied
+          echo "No filter pattern set. Using AppDirectory: $APP_DIRECTORY"
+          cd "$APP_DIRECTORY"
+        else
+          echo "No directory variables set. Executing from repository root."
+        fi
+
+      # --- VALIDATE & EXECUTE BUILD AND PUSH SCRIPT ---
+      - |
+        echo "Validating build-and-push script specified by BUILD_AND_PUSH_SCRIPT..."
+
+        if [ -z "$BUILD_AND_PUSH_SCRIPT" ]; then
+          echo "ERROR: BUILD_AND_PUSH_SCRIPT environment variable is not set or is empty."
+          exit 1
+        fi
+
+        if [ ! -f "$BUILD_AND_PUSH_SCRIPT" ]; then
+          echo "ERROR: Build and push script '$BUILD_AND_PUSH_SCRIPT' not found in $(pwd)."
+          exit 1
+        fi
+
+        chmod +x "$BUILD_AND_PUSH_SCRIPT"
+        echo "Executing standardized build script: $BUILD_AND_PUSH_SCRIPT"
+        ./"$BUILD_AND_PUSH_SCRIPT"
+
+  post_build:
+    commands:
+      - |
+        echo "Check after build phase errors - Post Build Phase"
+        echo "Code build variable value = $CODEBUILD_BUILD_SUCCEEDING"
+        # --- Explicit check for build phase status ---
+        if [ "$CODEBUILD_BUILD_SUCCEEDING" != "1" ]; then echo "Previous phase failed. Skipping build phase."; exit 1; fi
+        echo "--- Post-Build Configuration & Deployment ---"
+
+        # --- ENVIRONMENT CONTEXT INJECTION (Defaulting to dev) ---
+
+        CONTEXT_ENV=${DEPLOYMENT_ENVIRONMENT}
+        echo "Deployment Context determined:${CONTEXT_ENV}"
+
+        # Write the environment file so the startup script knows which values to use
+        mkdir -p context
+        echo "APP_NAME=${APP_NAME}" > context/app.env
+        echo "DEPLOYMENT_ENVIRONMENT=${DEPLOYMENT_ENVIRONMENT}" >> context/app.env
+        echo "ECR_AWS_ACCOUNT=${ECR_AWS_ACCOUNT}" >> context/app.env
+        echo "ECR_AWS_REGION=${ECR_AWS_REGION}" >> context/app.env
+        echo "Wrote environment file: context/app.env"
+
+        # --- Artifact Creation ---
+        echo "Creating deployment bundle..."
+        BUCKET=$ARTIFACT_BUCKET_NAME
+        BUNDLE_NAME="${APP_DIRECTORY}-bundle-$(date +%s).zip"
+
+        # ZIP UP: Ensure context/ folder is included
+        zip -r ../$BUNDLE_NAME appspec.yml scripts/ docker-compose.deploy.yml context/
+        cd ..
+        aws s3 cp $BUNDLE_NAME s3://${BUCKET}/${APP_NAME}/${BUNDLE_NAME}
+
+        # --- Deployment ---
+        echo "Starting CodeDeploy deployment..."
+        CODEDEPLOY_APP="${APP_NAME}-${GITHUB_BRANCH}-${CONTEXT_ENV}"
+        CODEDEPLOY_DG="${APP_NAME}-${GITHUB_BRANCH}-${CONTEXT_ENV}-DeploymentGroup"
+
+        aws deploy create-deployment \
+            --application-name "$CODEDEPLOY_APP" \
+            --deployment-group-name "$CODEDEPLOY_DG" \
+            --description "Multi-container deployment for commit $COMMIT_HASH" \
+            --revision "{\"revisionType\":\"S3\",\"s3Location\":{\"bucket\":\"$BUCKET\",\"key\":\"${APP_NAME}/${BUNDLE_NAME}\",\"bundleType\":\"zip\"}}"

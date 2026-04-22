@@ -1,0 +1,10 @@
+echo "Downing"
+docker-compose down
+echo "Building"
+docker-compose build
+#docker-compose build --no-cache
+
+echo "Upping"
+docker-compose up -d
+echo "Sleeping"
+sleep 30

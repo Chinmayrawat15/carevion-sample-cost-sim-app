@@ -1,0 +1,20 @@
+# Frontend service env vars for app-carevion-cost-sim (dev)
+#
+# DevOps loads this into SSM with:
+#   ./load_ssm_from_config_service.sh app-carevion-cost-sim dev frontend ./config/app-carevion-cost-sim.dev.frontend.dat
+#
+# After loading, each key is available at:
+#   /app-carevion-cost-sim/dev/services/frontend/<KEY>
+#
+# Copy this file to app-carevion-cost-sim.dev.frontend.dat, fill in real
+# values, hand it to DevOps, and KEEP IT OUT OF GIT (gitignored below).
+
+# --- Postgres (RDS) ---
+DB_HOST=
+DB_PORT=5432
+DB_NAME=
+DB_USER=
+DB_PASSWORD=
+
+# --- LLM (optional; step 7 memo generator) ---
+GEMINI_API_KEY=
